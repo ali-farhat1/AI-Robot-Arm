@@ -8,7 +8,7 @@ import argparse
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from robot_control.Robot_RL.environments.robot_env import RobotArmEnv
+from robot_control.Robot_RL.environments.robot_env_2 import RobotArmEnv
 import time
 
 # Create directories to hold models and logs
@@ -32,12 +32,12 @@ def train():
     )
 
     callback_on_best = StopTrainingOnRewardThreshold(
-        reward_threshold=300,
+        reward_threshold=500,
         verbose=1
     )
 
     stop_train_callback = StopTrainingOnNoModelImprovement(
-        max_no_improvement_evals=10,
+        max_no_improvement_evals=5,
         min_evals=10,
         verbose=1
     )
@@ -71,10 +71,9 @@ def test():
         action, _ = model.predict(obs)
         obs, _, terminated, truncated, _ = env.step(action)
         time.sleep(1./100.)
-        if terminated or truncated:
-            #break
-            pass
-
+        if terminated:
+            break
+            
 
 if __name__ == '__main__':
 

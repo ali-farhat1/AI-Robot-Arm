@@ -10,7 +10,10 @@ setup(
     packages=find_packages(exclude=['test']),
     include_package_data=True,
     package_data={
-        "robot_ai": ["prompts/*.txt"],
+    "robot_ai": [
+        "prompts/*.txt",
+        "llm/api_keys.env",
+    ],
     },
     install_requires=['setuptools'],
     zip_safe=True,

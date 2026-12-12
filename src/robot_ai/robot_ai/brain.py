@@ -1,18 +1,21 @@
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import String, Float32
 from tf2_ros import TransformException
 from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
 from tf2_msgs.msg import TFMessage
 from rclpy.duration import Duration
 from scipy.spatial.transform import Rotation as R
+import json
+from pathlib import Path
+from datetime import datetime
+from robot_ai.llm.AI_client import GroqClient
 
-
-
-from robot_ai.llm.AI_client import OpenRouterClient
 
 robot_actions = ["up_down", "right_left", "look_forward", "look_up", "look_down", "tilt_left", "tilt_right"]
+
+
 
 class Brain(Node):
     def __init__(self):
@@ -22,13 +25,37 @@ class Brain(Node):
 
         self.robot_action = self.create_publisher(String, '/robot_action', 10) # AI controls Robot 
 
+        # Skye Gets Ultrasonic Data
+        self.ultrasonic_sub = self.create_subscription(Float32, "/ultrasonic_data", self.ultrasonic_callback, 10)
+
+        # Skye Gets Live Cords of Robot Arm
         self.timer = self.create_timer(0.2, self.live_coords)
 
+        # Talking to the AI
         self.ai_response_publisher = self.create_publisher(String, "/ai/response", 10)
-        self.ai_request_subscriber = self.create_subscription(String, "ai/request", self.ai_request_callback, 10)
+        self.ai_request_subscriber = self.create_subscription(String, "/ai/request", self.ai_request_callback, 10)
+
+        # Control Signals for code to communcaite
+        self.control_pub = self.create_publisher(String, '/control_signal', 10)
+        self.control_sub = self.create_subscription( String, '/control_signal', self.control_subscriber_callback, 10)
+
+        # Status Update for UI
+        self.ai_status_publisher = self.create_publisher(String, "/robot/status", 10)
 
 
-        self.client = OpenRouterClient()
+        # AI Client
+        self.client = GroqClient()
+
+        # Messages waiting to be processed
+        self.pending_messages = []
+
+        # Prevent repeatedly asking for an API key
+        self.api_prompt_sent = False
+
+        # Ask UI for API key if one is missing
+        if self.client.NEED_API:
+            self.request_api_key()
+
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(
@@ -36,8 +63,26 @@ class Brain(Node):
             self
         )
 
-        self.live_servo_coord = {}
+        self.live_servo_coord_history = []
+        # How much goes to AI
+        self.servo_cord_history_limit = 20
 
+        self.ultrasonic_history = []
+        # How much goes to AI
+        self.ultrasonic_history_limit = 20
+
+
+    def ultrasonic_callback(self, distance):
+        self.ultrasonic_history.append(float(distance.data))
+        if len(self.ultrasonic_history) > self.ultrasonic_history_limit:
+            self.ultrasonic_history.pop(0)
+
+
+
+    def send_status(self, status):
+        msg = String()
+        msg.data = status
+        self.ai_status_publisher.publish(msg)
 
     def take_action(self, Action):
         msg = String()
@@ -47,9 +92,108 @@ class Brain(Node):
             self.robot_action.publish(msg)
 
     
+    def control_publisher_formatter(self, message):
+        msg = String()
+        msg.data = "Sender: brain |" + message
+        self.control_pub.publish(msg)
+
+
+    def control_subscriber_callback(self, msg):
+
+        data = msg.data
+        sender_part, message = data.split("|", 1)
+
+        sender = sender_part.replace("Sender:", "").strip().lower()
+        message = message.strip()
+
+        # Ignore messages sent by Brain
+        if sender == "brain":
+            return
+
+        # Respond to UI heartbeat
+        if sender == "ui" and message.startswith("BRAIN_PING:"):
+            ping_id = message.split(":", 1)[1]
+            self.control_publisher_formatter(f"BRAIN_PONG:{ping_id}")
+            return
+
+        self.get_logger().info(f"Received from {sender}: {message}")
+
+        # UI says API key has been saved
+        if message == "API_KEY_PROVIDED":
+            self.process_pending_messages()
+
+
+    
+    def handle_api_key_provided(self):
+        if self.ai_client.reload_api_key():
+
+            self.api_prompt_sent = False
+
+            self.process_pending_messages()
+
+    
+    def request_api_key(self):
+
+        if self.api_prompt_sent:
+            return
+        
+
+        self.control_publisher_formatter("API_KEY_ERROR")
+        self.api_prompt_sent = True
+
+
+    def save_ai_history(self, prompt, response):
+
+        history_file = Path.home() / "ros2_arm" / "src" / "robot_ai" / "robot_ai" / "ai_chat_history.txt"
+
+        try:
+            timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+            with open(history_file, "a", encoding="utf-8") as file:
+
+                file.write("\n" + "=" * 60 + "\n")
+                file.write(f"TIME: {timestamp}\n")
+                file.write("-" * 60 + "\n")
+
+                file.write("PROMPT:\n")
+                file.write(str(prompt) + "\n\n")
+
+                file.write("AI RESPONSE:\n")
+                file.write(json.dumps(response, indent=4, ensure_ascii=False) 
+                        if isinstance(response, (dict, list)) 
+                        else str(response))
+
+                file.write("\n" + "=" * 60 + "\n")
+
+        except Exception as e:
+            self.get_logger().error(f"Could not save AI history: {e}")
+
+
+    def process_pending_messages(self):
+
+        # Reload API key
+        if not self.client.reload_api_key():
+            return
+
+        self.api_prompt_sent = False
+
+        # Process messages in order
+        while self.pending_messages:
+
+            message = self.pending_messages[0]
+
+            success = self.handle_user_message(
+                message,
+                from_queue=True
+            )
+
+            # Stop if processing failed; keep the message
+            if not success:
+                break
+
+    
 
     def live_coords(self):
-        # TODO: make it be a dicitonary which stores TF values from 20 seconds/ticks before to now
 
         frames = [
             "servo1_body_link",
@@ -76,7 +220,6 @@ class Brain(Node):
                         rclpy.time.Time(),
                         timeout=Duration(seconds=1.0)
                     ):
-                        #print(f"Can't transform {frame}")
                         continue
 
                     trans = self.tf_buffer.lookup_transform(
@@ -87,6 +230,7 @@ class Brain(Node):
 
                     # Store the x, y, z values in the dictionary
                     coords_dict[frame] = {
+                        "parent_link": parent_links[num],
                         "x": trans.transform.translation.x,
                         "y": trans.transform.translation.y,
                         "z": trans.transform.translation.z
@@ -94,53 +238,123 @@ class Brain(Node):
 
 
                 except Exception as e:
-                    #print(frame, e)
                     return
             
-        self.live_servo_coord = coords_dict
+        self.live_servo_coord_history.append(coords_dict)
+        if len(self.live_servo_coord_history) > self.servo_cord_history_limit:
+            self.live_servo_coord_history.pop(0)
+    
 
 
     def ai_request_callback(self, msg):
-        response = self.ai_chat(msg.data)
-        if not response:
-            return
+        self.handle_user_message(msg.data)
 
+    
+    def handle_user_message(self, message, from_queue=False):
+
+        # Check whether an API key is available
+        if self.client.NEED_API:
+
+
+            # Save the message if it hasn't already been queued
+            if not from_queue:
+                self.pending_messages.append(message)
+
+            # Ask the UI for an API key
+            self.request_api_key()
+
+            return False
+
+        # Process the message
+        success = self.process_user_message(message)
+
+        # If this was a queued message, remove it only after success
+        if from_queue and success:
+            self.pending_messages.pop(0)
+
+        return success
+
+
+    
+    def process_user_message(self, message):
+
+        # Get initial AI response
+        response = self.ai_chat(message)
+
+        # Save every response received from the AI
+        self.save_ai_history(message, response)
+
+        if not response:
+            return False
+
+        # Resolve memories if needed
         response = self.resolve_memory(response)
+
         if not response:
-            return
+            return False
 
-        for action in response.get("action_sequence", []):
-            self.take_action(action)
+        # Execute robot actions
+        try:   # This is because now it is only mandatory for the AI to send "text". Others are optional
+            for action in response.get("action_sequence", []):
+                self.take_action(action)
+        except Exception as e:
+            pass
 
-        # publish/handle response here same as before
+        # Send response to UI
         msg = String()
-        msg.data = str(response)
+        msg.data = json.dumps(response)
 
         self.ai_response_publisher.publish(msg)
 
+        return True
 
 
-    def resolve_memory(self, response, previous_memory="", depth=0):
+
+    def resolve_memory(self, response, previous_memory=None, depth=0):
+
         query = response.get("memory_query")
+
         if not query:
             return response
 
-        print("Searching Memory")
+        self.send_status("Searching Memory")
+
         memory_result = self.client.recall_memory(query)
-        print(f"Memory Result: {memory_result}")
-        full_memory = str(previous_memory) + str(memory_result)
+        self.get_logger().info(f"Memory Result: {memory_result}")
 
-        at_cap = depth >= 2  
+        # Build up a clean list of memory fragments instead of concatenating strings
+        memory_chunks = list(previous_memory) if previous_memory else []
+        found_something = bool(memory_result)
+        if found_something:
+            memory_chunks.append(memory_result)
 
-        context = {"recalled_memory": full_memory}
-        prompt = "Here is what you recalled."
+        at_cap = depth >= 2
+
+        context = {
+            "recalled_memory": memory_chunks,
+            "memory_found": bool(memory_chunks),
+        }
 
         if at_cap:
             context["memory_search_limit_reached"] = True
+            if memory_chunks:
+                prompt = (
+                    "This is the last memory search you can do right now. "
+                    "Answer using only what is in recalled_memory, even if it's incomplete or uncertain."
+                )
+            else:
+                prompt = (
+                    "This is the last memory search you can do right now, and nothing was found. "
+                    "Do not invent a memory. Say plainly that you don't recall this."
+                )
+        elif not found_something:
             prompt = (
-                "Here is what you recalled. This is the last memory you can search for right now — "
-                "you must answer with what you have, even if it's incomplete or uncertain."
+                "This search found nothing new. Do not invent a memory. "
+                "You may try another memory_query if something else is worth checking, "
+                "or answer honestly that you don't recall it."
             )
+        else:
+            prompt = "Here is what you recalled."
 
         followup = self.ai_chat(prompt=prompt, addtional_ai_context=context)
 
@@ -148,19 +362,24 @@ class Brain(Node):
             return None
 
         if at_cap or not followup.get("memory_query"):
+            self.send_status("Got Memory")
             return followup
 
-        return self.resolve_memory(followup, previous_memory=full_memory, depth=depth + 1)
+        return self.resolve_memory(followup, previous_memory=memory_chunks, depth=depth + 1)
 
             
             
     def ai_chat(self, prompt, addtional_ai_context = ""):
         try:
             context = {}
-            if self.live_servo_coord:
-                context["Robot Tf Reading from 20 seconds ago to now"] = self.live_servo_coord
+            if self.live_servo_coord_history:
+                context[f"Robot Tf Reading from {self.servo_cord_history_limit} ticks ago to now"] = self.live_servo_coord_history
+            if self.ultrasonic_history:
+                context[f"Robot Ultrasonic Reading from {self.servo_cord_history_limit} ticks ago to now"] = self.ultrasonic_history
             if addtional_ai_context:
                 context.update(addtional_ai_context)
+
+            self.send_status("Getting Response")
 
             response = self.client.chat_main(prompt=prompt, addtional_ai_context=context)
 
@@ -184,20 +403,20 @@ class Brain(Node):
         user_input = input("You: ")
 
         try:
-            addtional_ai_context =  {"Current Robot Tf Reading: " : self.live_servo_coord}
+            addtional_ai_context =  {"Current Robot Tf Reading: " : self.live_servo_coord_history}
             response = self.client.chat_main(
                 prompt=user_input,
                 addtional_ai_context= addtional_ai_context
             )
 
-            print("AI:", response)
+            self.get_logger().info("AI:", response)
 
             if response["action_sequence"]:
                 for action in response["action_sequence"]:
                     self.take_action(action)
         
         except Exception as e:
-            print("Error:", e)
+            self.get_logger().error("Error:", e)
         
 
 

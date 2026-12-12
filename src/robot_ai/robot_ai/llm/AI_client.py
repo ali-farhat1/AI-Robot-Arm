@@ -1,234 +1,359 @@
-# Made By Faith Makes
+# API call structure and fallbacks are from Faith Makes
+"""
+AI_client.py: Skye's connection to the LLM (via Groq).
+"""
 
+# ══════════════════════════════════════════════════════════════════════════
+# 1. IMPORTS & SETUP
+# ══════════════════════════════════════════════════════════════════════════
 
+# ── Standard library ──
 import json
-import sys
 import time
-import base64
 import logging
+import os  # (was previously only available through the star import below)
 from pathlib import Path
-from ament_index_python.packages import get_package_share_directory
 from typing import Optional
-import threading
-import requests
-from .memory_manager import *
+
+# ── Third party ──
+from groq import Groq
 from dotenv import load_dotenv
+
+# ── Local modules ──
+from .memory_manager import *
 from .hybrid_memory import SkyeMemory
 
+# ── Logging ──
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("openrouter_client")
+logger = logging.getLogger("groq_client")
 
+# ── Skye's long-term (hybrid) memory, used by recall_memory() and "exit" ──
 memory = SkyeMemory()
 
-BASE_DIR = Path(__file__).resolve().parent
+# Groq API configuration is loaded from config/api_keys/api_keys.env.
+GROQ_API_KEY = ""
 
-load_dotenv(dotenv_path=BASE_DIR / "api_keys.env")
+# Groq requires a model identifier for each request. Keep the choice here
+# so the rest of Skye does not need model-selection or fallback logic.
+GROQ_MODEL = "openai/gpt-oss-120b"
 
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY_2")
+# ══════════════════════════════════════════════════════════════════════════
+# 2. PATHS & CONFIGURATION
+# ══════════════════════════════════════════════════════════════════════════
 
+# ── memory.json location ──
+BASE = str(Path(__file__).resolve().parent.parent / "memory")
+MEMORY_PATH = os.path.join(BASE, "memory.json")
+
+# ── Prompt files (all live in ../prompts/) ──
 ROOT = Path(__file__).resolve().parent.parent
 
 PROMPT_PATH = ROOT / "prompts" / "prompt.txt"
-MEMORY_PROMPT_PATH = ROOT / "prompts" / "memoryprompt.txt"
+MEMORY_PROMPT_PATH = ROOT / "prompts" / "memoryprompt.txt"           # used when saving memories on "exit"
+FORMAT_CORRECTOR_PROMPT = ROOT / "prompts" / "formatcorrectorprompt.txt"  # used to repair bad JSON
+SPIRIT_PROMPT = ROOT / "prompts" / "spirit.txt"
+SAFTEY_PROMPT = ROOT / "prompts" / "saftey.txt"
+RESPONSE_RULES = ROOT / "prompts" / "response_rules.txt"
+BODY_DYNAMIC = ROOT / "prompts" / "body_dynamic.txt" 
+SOUL_MD = ROOT / "prompts" / "soul.md"
+# ── Conversation cap: how many recent turns to keep in memory.json ──
+# (negative because it's used as a slice: list[CAP:] keeps the last 8)
+CAP = -8
+
+# ── Request settings ──
+DEFAULT_MAX_TOKENS = 3000
+DEFAULT_TEMPERATURE = 0.7
+MAX_RETRIES = 2
+RETRY_DELAY = 3
 
 
-
-def _load_api_key() -> str:
-    try:
-        with open(API_KEY_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        key = data.get("openrouter_api_key", "").strip()
-        if not key:
-            raise ValueError("openrouter_api_key is empty in api_keys.json")
-        return key
-    except FileNotFoundError:
-        raise RuntimeError(f"api_keys.json not found at: {API_KEY_PATH}")
-    except Exception as e:
-        raise RuntimeError(f"Failed to load OpenRouter API key: {e}")
+# ══════════════════════════════════════════════════════════════════════════
+# 3. HELPERS: API KEY, PROMPTS, memory.json
+# ══════════════════════════════════════════════════════════════════════════
 
 
-# TODO: split these Ai's in three levels of intelligence, and use the 2nd level Ai as the main one to decide what to use for each task.
-TEXT_MODELS: list[str] = [
-    "inclusionai/ling-3.0-flash:free",
-    "nvidia/nemotron-3-nano-30b-a3b:free",
-    "nvidia/nemotron-3-super-120b-a12b:free",
-    "arcee-ai/trinity-large-preview:free",
-    "nousresearch/hermes-3-llama-3.1-405b:free",
-    "minimax/minimax-m2.5:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "qwen/qwen3-next-80b-a3b-instruct:free",
-    "qwen/qwen3-coder:free",
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "google/gemma-3-27b-it:free",
-    "z-ai/glm-4.5-air:free",
-    "nvidia/nemotron-3-nano-30b-a3b:free",
-    "cognitivecomputations/dolphin-mistral-24b-venice-edition:free",
-    "google/gemma-3-12b-it:free",
-    "nvidia/nemotron-nano-12b-v2-vl:free",
-    "nvidia/nemotron-nano-9b-v2:free",
-    "google/gemma-3-4b-it:free",
-    "google/gemma-3n-e4b-it:free",
-    "meta-llama/llama-3.2-3b-instruct:free",
-    "google/gemma-3n-e2b-it:free",
-    "liquid/lfm-2.5-1.2b-instruct:free",
-    "liquid/lfm-2.5-1.2b-thinking:free",
-]
-
-VISION_MODELS: list[str] = [
-    "nvidia/nemotron-nano-12b-v2-vl:free",
-    "nvidia/llama-nemotron-embed-vl-1b-v2:free",
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "google/gemma-3n-e4b-it:free",
-    "google/gemma-3n-e2b-it:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "nvidia/nemotron-3-super-120b-a12b:free",
-]
-
-API_URL               = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MAX_TOKENS    = 4096
-DEFAULT_TEMPERATURE   = 0.7
-REQUEST_TIMEOUT       = 60   # seconds per request
-MAX_RETRIES_PER_MODEL = 2    # attempts before moving to next model
-RETRY_DELAY           = 3    # seconds between retries
-RATE_LIMIT_COOLDOWN   = 200   # seconds before retrying a rate-limited model
-
-_rate_limited: dict[str, float] = {}
-
-
+# ── Prompt loading ──
 def load_system_prompt(PROMPT_PATH = PROMPT_PATH) -> str:
+    """Read a prompt .txt file. Falls back to a basic prompt if it can't be read."""
     try:
         with open(PROMPT_PATH, "r", encoding="utf-8") as f:
             return f.read()
     except Exception as e:
-        print(f"⚠️ prompt.txt couldn't be loaded: {e}")
+        logger.warning(f"⚠️ prompt.txt couldn't be loaded: {e}")
         return "You are Skye, a helpful AI assistant."
 
 
-
-class OpenRouterClient:
-
-    def __init__(self) -> None:
-        self.api_key  = OPENROUTER_API_KEY
-        self._headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type":  "application/json",
-            "HTTP-Referer":  "https://github.com/mark-xxv",
-            "X-Title":       "SKYE",
+# ── memory.json (at MEMORY_PATH): identity, goals, working memory, diary —
+# same idea as reference-loop.mjs. episodic_log IS the diary. read/written
+# constantly as Skye lives — the file itself is the source of truth, not this
+# file, so nothing here duplicates its content. ──
+def load_memory() -> dict:
+    """Load memory.json. If it's missing/broken, return an empty default structure."""
+    try:
+        with open(MEMORY_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        logger.warning(f"⚠️ memory.json couldn't be loaded: {e}")
+        return {
+            "identity": "",
+            "goals": {"wants": [], "longing": 0.0, "next_try": ""},
+            "working_memory": {
+                "state": "",
+                "mood": {"v": 0.0, "e": 0.0},
+                "rules": [],
+                "reflexes": [],
+                "recent_conversation": [],
+                "pending_identity_proposal": ""
+            },
+            "episodic_log": []
         }
 
+
+def save_memory() -> None:
+    """Write the in-memory `mem` dict back to memory.json."""
+    os.makedirs(BASE, exist_ok=True)
+    with open(MEMORY_PATH, "w", encoding="utf-8") as f:
+        json.dump(mem, f, indent=2)
+
+
+# Loaded once when this module is imported, then updated in place.
+mem = load_memory()
+
+
+# NEW: append-only diary write. episodic_log is the diary — dedup against the
+# last line so a repeated turn doesn't spam it, cap it so it can't grow forever.
+def log_diary(line: str) -> None:
+    line = " ".join(line.split()).strip()[:140]   # collapse whitespace, max 140 chars
+    if not line:
+        return
+    log = mem["episodic_log"]
+    if log and log[-1] == line:                   # skip exact repeat of last entry
+        return
+    log.append(line)
+    mem["episodic_log"] = log[-200:]              # keep only the last 200 entries
+
+
+# ── System prompt builder ──
+def build_system_prompt() -> str:
+    """
+    Assemble Skye's full system prompt from the prompt files plus the live
+    contents of memory.json (identity, wants, working memory, recent diary).
+    """
+    # Static prompt files
+    body   = load_system_prompt(BODY_DYNAMIC)
+    response_rules = load_system_prompt(RESPONSE_RULES)
+    soul = load_system_prompt(SOUL_MD)
+
+    # Live data from memory.json
+    wm = mem["working_memory"]
+    wants = mem["goals"]["wants"]
+    wants_block = ("\n- " + "\n- ".join(wants)) if wants else "\n(none yet)"
+    rules_block = ("\nstanding rules:\n- " + "\n- ".join(wm["rules"])) if wm["rules"] else ""
+
+    # Only the 5 most recent diary lines go to the AI
+    diary = mem["episodic_log"][-5:]
+    diary_block = "\n".join("- " + line for line in diary) if diary else "(nothing yet)"
+
+    return (
+        "\n\n== YOUR BODY ==\n" + body
+        + "\n\n== YOUR IDENTITY ==\n" + soul
+        + "\n\n== LONG-ARC WANTS ==" + wants_block
+        + "\n\n== WORKING MEMORY ==\nstate: " + wm["state"]
+        + f" · mood v {wm['mood']['v']:.1f} e {wm['mood']['e']:.1f}" + rules_block
+        + "\n\n== RECENT DIARY ==\n" + diary_block
+        + "\n\n== RESPONSE RULES ==\n" + response_rules
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 4. THE CLIENT
+# ══════════════════════════════════════════════════════════════════════════
+
+class GroqClient:
+
+    def __init__(self) -> None:
+        self.NEED_API = True
+        self.api_key = self._load_api_key()
+        self.model = GROQ_MODEL
+        self.client = None
+
         # Current chat stored in memory for less delay
-        self.chat = []
+        self.chat_history = []
 
-    def _is_rate_limited(self, model: str) -> bool:
-        ts = _rate_limited.get(model)
-        if ts is None:
-            return False
-        if time.time() - ts > RATE_LIMIT_COOLDOWN:
-            del _rate_limited[model]
-            return False
-        return True
+        # Kept for compatibility with the rest of Skye's code
+        self.last_reasoning_details = None
 
-    def _mark_rate_limited(self, model: str) -> None:
-        _rate_limited[model] = time.time()
-        logger.warning(
-            f"[OpenRouter] Rate limited: {model} — "
-            f"cooling down for {RATE_LIMIT_COOLDOWN}s"
-        )
+        self.reload_api_key()
+
+    # ──────────────────────────────────────────────────────────────────────
+    # API KEY
+    # ──────────────────────────────────────────────────────────────────────
+
+    def _load_api_key(self) -> str:
+        global GROQ_API_KEY
+
+        # Shared API configuration path
+        PROJECT_DIR = Path.home() / "ros2_arm"
+        API_KEYS_DIR = PROJECT_DIR / "config" / "api_keys"
+        API_KEYS_FILE = API_KEYS_DIR / "api_keys.env"
+
+        # Create the folder and file if they do not exist
+        API_KEYS_DIR.mkdir(parents=True, exist_ok=True)
+        API_KEYS_FILE.touch(exist_ok=True)
+
+        # Read the Groq API key
+        load_dotenv(dotenv_path=API_KEYS_FILE, override=True)
+        GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+        self.NEED_API = not bool(GROQ_API_KEY)
+        return GROQ_API_KEY
+
+    def reload_api_key(self) -> bool:
+        """Reload the API key after it has been added or changed."""
+        self.api_key = self._load_api_key()
+        self.client = Groq(api_key=self.api_key) if self.api_key else None
+        return self.client is not None
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Low-level Groq API call
+    # ──────────────────────────────────────────────────────────────────────
 
     def _call(
         self,
-        model: str,
         messages: list[dict],
-        max_tokens: int = DEFAULT_MAX_TOKENS,
-        temperature: float = DEFAULT_TEMPERATURE,
-        response_format: Optional[dict] = None,
-    ) -> Optional[str]:
-        payload: dict = {
-            "model":       model,
-            "messages":    messages,
-            "max_tokens":  max_tokens,
-            "temperature": temperature,
-        }
-        if response_format:
-            payload["response_format"] = response_format
-
-        for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
-            try:
-                resp = requests.post(
-                    API_URL,
-                    headers=self._headers,
-                    json=payload,
-                    timeout=REQUEST_TIMEOUT,
-                )
-
-                if resp.status_code == 429:
-                    self._mark_rate_limited(model)
-                    return None
-
-                if resp.status_code == 200:
-                    data    = resp.json()
-                    content = (
-                        data.get("choices", [{}])[0]
-                            .get("message", {})
-                            .get("content", "")
-                    )
-                    return content.strip() if content else None
-
-                logger.warning(
-                    f"[OpenRouter] {model} → HTTP {resp.status_code} "
-                    f"(attempt {attempt}/{MAX_RETRIES_PER_MODEL})"
-                )
-
-            except requests.exceptions.Timeout:
-                logger.warning(
-                    f"[OpenRouter] {model} → Timeout "
-                    f"(attempt {attempt}/{MAX_RETRIES_PER_MODEL})"
-                )
-            except Exception as e:
-                logger.error(f"[OpenRouter] {model} → Unexpected error: {e}")
-
-            if attempt < MAX_RETRIES_PER_MODEL:
-                time.sleep(RETRY_DELAY)
-
-        return None
-
-    def _call_with_fallback(
-        self,
-        pool: list[str],
-        messages: list[dict],
-        model: Optional[str] = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
         response_format: Optional[dict] = None,
     ) -> str:
-        if model and not self._is_rate_limited(model):
-            result = self._call(model, messages, max_tokens, temperature, response_format)
-            if result:
-                return result
-            logger.info(
-                f"[OpenRouter] Requested model failed, "
-                f"falling back to pool: {model}"
+        """Send a chat-completion request to Groq and return its text."""
+
+        if not self.client:
+            raise RuntimeError(
+                "Groq API key is missing. Add GROQ_API_KEY to config/api_keys/api_keys.env."
             )
 
-        for m in pool:
-            if self._is_rate_limited(m):
-                continue
-            #logger.info(f"[OpenRouter] Trying: {m}")
-            result = self._call(m, messages, max_tokens, temperature, response_format)
-            if result:
-                #logger.info(f"[OpenRouter] ✓ Success: {m}")
-                print(m)
-                return result
+        request_args = {
+            "model": GROQ_MODEL,
+            "messages": messages,
+            "max_completion_tokens": max_tokens,
+            "temperature": temperature,
+        }
 
-        raise RuntimeError(
-            "[OpenRouter] All models failed or are rate-limited. "
-            "Check your API key and network connection."
+        if response_format:
+            request_args["response_format"] = response_format
+
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                response = self.client.chat.completions.create(**request_args)
+                content = response.choices[0].message.content
+
+                if not content:
+                    raise RuntimeError("Groq returned an empty response.")
+
+                return content.strip()
+
+            except Exception as e:
+                logger.warning(
+                    f"[Groq] Request failed (attempt {attempt}/{MAX_RETRIES}): {e}"
+                )
+
+                if attempt < MAX_RETRIES:
+                    time.sleep(RETRY_DELAY)
+                else:
+                    raise RuntimeError(f"[Groq] API request failed: {e}") from e
+
+        raise RuntimeError("[Groq] API request failed.")
+
+    def _call_with_retry(
+        self,
+        messages: list[dict],
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+        response_format: Optional[dict] = None,
+    ) -> str:
+        """Call Groq using the single configured model, with retries."""
+        return self._call(
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            response_format=response_format,
         )
 
+    # ──────────────────────────────────────────────────────────────────────
+    # Memory
+    # ──────────────────────────────────────────────────────────────────────
+
+    ### NEED TO IMPLEMENT
     def _background_memory_saver(self):
         pass
+
+    def recall_memory(self, query):
+        """Search Skye's long-term memory (called by Brain.resolve_memory)."""
+        reponse = memory.recall(query)
+
+        return reponse
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Response validation
+    # ──────────────────────────────────────────────────────────────────────
+
+    def validate_response(self, data: dict) -> bool:
+        """
+        Check Skye's JSON reply. Only "text" is required.
+
+        Optional fields are type-checked only when present. Unknown keys are
+        logged and ignored. A goal or task, if sent, must still be complete,
+        and so must "mood" (both v and e).
+        """
+        def fail(message):
+            logger.warning(f"Validation failed: {message}")
+            return False
+
+        def check(obj, types, where, required=()):
+            if not isinstance(obj, dict):
+                return fail(f"{where} is {type(obj).__name__}, not a dict")
+            missing = set(required) - obj.keys()
+            if missing:
+                return fail(f"{where} is missing {missing}")
+            for key, value in obj.items():
+                if key not in types:
+                    logger.warning(f"Ignoring unknown key {where}.{key}")
+                    continue
+                # bool is a subclass of int, so rule it out explicitly
+                if isinstance(value, bool) or not isinstance(value, types[key]):
+                    return fail(f"{where}.{key} is {type(value).__name__}")
+            return True
+
+        top = {"text": str, "goals": list, "action_sequence": list,
+               "memory": dict, "identity_proposal": str, "memory_query": str}
+        if not check(data, top, "reply", required=("text",)):
+            return False
+
+        memory = data.get("memory", {})
+        if not check(memory, {"state": str, "mood": dict, "log": str}, "memory"):
+            return False
+
+        if "mood" in memory:
+            number = (int, float)
+            if not check(memory["mood"], {"v": number, "e": number},
+                         "mood", required=("v", "e")):
+                return False
+
+        for goal in data.get("goals", []):
+            if not check(goal, {"goal": str, "tasks": list},
+                         "goal", required=("goal", "tasks")):
+                return False
+            for task in goal["tasks"]:
+                if not check(task, {"name": str, "status": str, "notes": str},
+                             "task", required=("name", "status", "notes")):
+                    return False
+                if task["status"] not in ("pending", "active", "done"):
+                    return fail(f"bad status {task['status']!r}")
+        return True
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Chat methods (high level)
+    # ──────────────────────────────────────────────────────────────────────
 
     def chat(
         self,
@@ -237,45 +362,61 @@ class OpenRouterClient:
             "You are Skye, an AI assistant inspired by Wall-E. "
             "Be concise, helpful, and precise."
         ),
-        model: Optional[str] = None,
+        model: Optional[str] = None,  # ignored; model is configured in api_keys.env
         max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
     ) -> str:
+        """Simple one-shot chat: system prompt + one user message -> plain text."""
         messages = [
             {"role": "system", "content": system},
             {"role": "user",   "content": prompt},
         ]
-        return self._call_with_fallback(
-            TEXT_MODELS, messages, model, max_tokens, temperature
-        )
+        return self._call_with_retry(messages, max_tokens, temperature)
 
-    def recall_memory(self, query):
-        reponse = memory.recall(query)
-
-        return reponse
+    def multi_turn(
+        self,
+        messages: list[dict],
+        model: Optional[str] = None,  # ignored; model is configured in api_keys.env
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = DEFAULT_TEMPERATURE,
+    ) -> str:
+        """Chat with a full, pre-built messages list -> plain text."""
+        return self._call_with_retry(messages, max_tokens, temperature)
 
     def chat_json(
         self,
         prompt: str,
-        system: str = load_system_prompt(),
-        model: Optional[str] = None,
+        system: Optional[str] = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         addtional_ai_context: dict = {}
     ) -> dict:
+        """Ask Groq for JSON, validate it, and retry with the format prompt if needed."""
+
+        # ── 1. Pick the system prompt ──
+        if system is None:
+            system = build_system_prompt()
+
 
         messages = [
             {"role": "system", "content": system + str(addtional_ai_context)},
             {"role": "user", "content": prompt},
         ]
 
-        while True:
-            raw = self._call_with_fallback(
-                TEXT_MODELS, messages, model, max_tokens, temperature=0.2
-            )
+        # ── 2. First attempt (low temperature for consistent JSON) ──
+        raw = self._call_with_retry(
+            messages, max_tokens, temperature=DEFAULT_TEMPERATURE
+        )
+
+        clean = ""
+
+        # ── 3. Parse + validate, repairing the format if needed ──
+        MAX_FORMAT_RETRIES = 3
+        for attempt in range(MAX_FORMAT_RETRIES):
 
             try:
                 clean = raw.strip()
 
+                # Remove markdown code fences (```json ... ```)
                 if clean.startswith("```"):
                     parts = clean.split("```")
                     clean = parts[1] if len(parts) > 1 else clean
@@ -284,172 +425,113 @@ class OpenRouterClient:
 
                 clean = clean.strip().rstrip("`").strip()
 
-                return json.loads(clean)
+                clean = json.loads(clean)
 
-            except json.JSONDecodeError as e:
+                # Additinoal checks
+                check = self.validate_response(clean)
+                if not check:
+                    raise ValueError("Wrong Format")
+
+
+                return clean
+
+            except Exception as e:
                 logger.warning(f"Invalid JSON: {e}")
 
-                messages.append({
-                    "role": "assistant",
-                    "content": raw
-                })
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "Your previous response was not valid JSON. "
-                        "Return ONLY valid JSON. Do not use markdown or ```json fences."
-                    )
-                })
-           
+                # Convert the failed response back into proper JSON
+                if isinstance(clean, (dict, list)):
+                    broken_response = json.dumps(clean, ensure_ascii=False)
+                else:
+                    broken_response = str(clean)
 
-    def vision(
-        self,
-        prompt: str,
-        image_b64: str,
-        mime: str = "image/png",
-        system: str = "Analyze the image and describe what you see clearly and concisely.",
-        model: Optional[str] = None,
-        max_tokens: int = 1024,
-    ) -> str:
-        messages = [
-            {"role": "system", "content": system},
-            {
-                "role": "user",
-                "content": [
+                # Ask the format corrector to repair it
+                messages = [
                     {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{mime};base64,{image_b64}"
-                        },
+                        "role": "system",
+                        "content": load_system_prompt(FORMAT_CORRECTOR_PROMPT)
                     },
-                    {"type": "text", "text": prompt},
-                ],
-            },
-        ]
-        return self._call_with_fallback(
-            VISION_MODELS, messages, model, max_tokens, temperature=0.2
-        )
+                    {
+                        "role": "user",
+                        "content": broken_response
+                    }
+                ]
 
-    def vision_from_file(
-        self,
-        prompt: str,
-        image_path: str,
-        system: str = "Analyze the image and describe what you see clearly and concisely.",
-        model: Optional[str] = None,
-        max_tokens: int = 1024,
-    ) -> str:
-        path = Path(image_path)
-        mime_map = {
-            ".png":  "image/png",
-            ".jpg":  "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".webp": "image/webp",
-            ".gif":  "image/gif",
-        }
-        mime = mime_map.get(path.suffix.lower(), "image/png")
+                raw = self._call_with_retry(
+                    messages,
+                    max_tokens,
+                    temperature=0.2
+                )
 
-        with open(path, "rb") as f:
-            image_b64 = base64.b64encode(f.read()).decode("utf-8")
+                continue
 
-        return self.vision(prompt, image_b64, mime, system, model, max_tokens)
+        raise RuntimeError("Could not get valid JSON after format-correction retries")
 
-    def multi_turn(
-        self,
-        messages: list[dict],
-        model: Optional[str] = None,
-        max_tokens: int = DEFAULT_MAX_TOKENS,
-        temperature: float = DEFAULT_TEMPERATURE,
-    ) -> str:
-    
-        return self._call_with_fallback(
-            TEXT_MODELS, messages, model, max_tokens, temperature
-        )
-
-    def available_models(self) -> dict:
-        return {
-            "text_models":   TEXT_MODELS,
-            "vision_models": VISION_MODELS,
-            "rate_limited":  list(_rate_limited.keys()),
-            "total_text":    len(TEXT_MODELS),
-            "total_vision":  len(VISION_MODELS),
-        }
-
-    
     def chat_main(self,
         prompt: str,
-        system: str = load_system_prompt(),
-        model: Optional[str] = None,
+        system: Optional[str] = None,
+        add_chat_history : bool = True,
+        model: Optional[str] = None,  # ignored; model is configured in api_keys.env
         max_tokens: int = DEFAULT_MAX_TOKENS,
         addtional_ai_context: dict = {}
         ) -> dict:
+        """
+        Main entry point used by Brain. One full conversation turn:
 
+            - "exit"  -> summarize the chat into long-term memory and stop
+            - else    -> ask the AI (with chat history + extra context),
+                         then record the turn in chat_history, memory.json
+                         and the diary.
+
+        Returns Skye's validated JSON reply as a dict.
+        """
+
+        # CHANGED: same fresh-build fix as chat_json.
+        if system is None:
+            system = build_system_prompt()
+
+        # ── Special command: "exit" saves this chat to long-term memory ──
         if prompt.lower() == "exit":
-            current = str(self.chat)
-            memeory_saver = self.chat_json(prompt=current, system=load_system_prompt(MEMORY_PROMPT_PATH))
+            current = str(self.chat_history)
+            memeory_saver = self.chat_json(prompt=current, system=MEMORY_PROMPT_PATH)
             memory.ai_add(memeory_saver)
             print(memeory_saver)
             return {}
+
+        # ── Build the extra context sent along with the system prompt ──
+        ai_context = str(addtional_ai_context)
+
+        if add_chat_history:
+            ai_context = str(addtional_ai_context) + ", " + "current chat: " + str(self.chat_history)
         
-        
-        ai_context = str(addtional_ai_context) + ", " + "current chat: " + str(self.chat)
+        #print(system)
+        #print(f"Additonial contxt\n", ai)
 
-        # call AI normally with build in function
-        result = self.chat_json(prompt, system, model, max_tokens, ai_context)
+        # ── Call AI normally with build in function ──
+        result = self.chat_json(prompt, system=system, max_tokens=max_tokens, addtional_ai_context=ai_context)
 
-        self.chat.append({"User": prompt, "Skye": result})
+        # ── Record the turn ──
+        self.chat_history.append({"User": prompt, "Skye": result})
 
-        # Save chat memory in .json
-        threading.Thread(target=short_term_memory, args=(prompt, result)).start()
+        mem["working_memory"]["recent_conversation"].append({"user": prompt, "skye": result})
+        mem["working_memory"]["recent_conversation"] = mem["working_memory"]["recent_conversation"][CAP:]
+        log_diary(result.get("text", ""))
+        save_memory()
 
         return result
-        
 
-"""class AI_client(Node):
-    def __init__(self):
-        super().__init__('Robot_AI_Client')
+    # ──────────────────────────────────────────────────────────────────────
+    # Info
+    # ──────────────────────────────────────────────────────────────────────
 
-        self.ai_response_publisher = self.create_publisher(String, "/ai/response", 10)
-        self.ai_request_subscriber = self.create_subscription(String, "ai/request", ai_request_callback, 10)
-
-        self.client = OpenRouterClient()
-
-    
-    def ai_request_callback(self, user_input):
-        prompt = user_input.data
-
-        self.ai_chat(prompt)
+    def available_models(self) -> dict:
+        """Return the configured LLM provider information."""
+        return {
+            "provider": "Groq",
+            "configured": bool(self.client and self.model),
+        }
 
 
-    def ai_chat(self, prompt):
-        try:
-            response = client.chat_main(
-                prompt=user_input,
-                system=load_system_prompt()
-            )
-
-            msg = String()
-            msg.data = "AI: " + str(response)
-            
-            self.ai_response_publisher.publish(msg)
-
-        except Exception as e:
-            msg = String()
-            msg.data = "Error: " + str(e)
-
-            self.ai_response_publisher.publish(msg)"""
-            
+# Backwards-compatible name so existing Skye imports do not need changing.
+OpenRouterClient = GroqClient
 
 
-
-def main():
-    rclpy.init()
-    node = AI_client()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    node.destroy_node()
-    rclpy.shutdown()
-
-if __name__ == '__main__':
-    main()

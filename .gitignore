@@ -4,5 +4,13 @@ log/
 .vscode/
 __pycache__/
 *.pyc
-src/robot_ai/robot_ai/llm/api_keys.env
 src/robot_ai/robot_ai/memory/
+*.egg-info/
+*.env
+src/robot_ai/robot_ai/ai_chat_history.txt
+api_keys.env
+memory.json
+ai_chat_history.txt
+build/
+install/
+log/

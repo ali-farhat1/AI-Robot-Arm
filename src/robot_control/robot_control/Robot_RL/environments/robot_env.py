@@ -6,6 +6,7 @@ import pybullet as p
 import pybullet_data
 import random
 
+#  IDEA: make it have the exact joint angles at the present, and the change of it from the previous action
 
 URDF_PATH = "/home/ali/ros2_arm/src/robot_control/robot_control/urdf/Robot_stable.urdf"
 
@@ -28,10 +29,12 @@ TOTAL_STEPS = 1000
 MAX_STEPS = 100000
 
 # Number of previous actions included in the observation
-ACTION_HISTORY_LENGTH = 10
+ACTION_HISTORY_LENGTH = 30
 
 # Observation and action dimensions
-INPUTS = 7 + ACTION_HISTORY_LENGTH
+# 8 base features: joint angle, joint angle change, tip height, tip velocity,
+# phase, energy, nod_low, nod_high  (+ ACTION_HISTORY_LENGTH past actions)
+INPUTS = 8 + ACTION_HISTORY_LENGTH
 OUTPUTS = 1
 
 # Required nods to complete an episode
@@ -40,7 +43,11 @@ NOD_PER_EPISODE = 3
 # Motion parameters
 MAX_JOINT_SPEED_DEG_PER_SEC = 120.0
 STILL_GRACE_TICKS = 50
-JERK_WEIGHT = 0.005
+JERK_WEIGHT = 0.05
+
+# Simulation timestep (PyBullet default is 1/240; set explicitly so it can't
+# silently drift out of sync with the dt used for acceleration calculations)
+SIM_TIMESTEP = 1 / 240
 
 
 # Initial robot pose
@@ -54,10 +61,15 @@ start_pose = {
 
 
 # Register the environment with Gymnasium
-register(
-    id="robotarm-env",
-    entry_point="RobotEnv:RobotArmEnv"
-)
+# (guarded so re-importing this module, e.g. in subprocess workers for
+# vectorized envs, doesn't raise "Cannot re-register id")
+try:
+    register(
+        id="robotarm-env",
+        entry_point="RobotEnv:RobotArmEnv"
+    )
+except gym.error.Error:
+    pass
 
 
 class RobotArmEnv(gym.Env):
@@ -69,7 +81,7 @@ class RobotArmEnv(gym.Env):
         )
 
         # Observation vector:
-        # joint angle, tip height, tip velocity, phase,
+        # joint angle, joint angle change, tip height, tip velocity, phase,
         # energy, nod limits, and recent actions.
         self.observation_space = gym.spaces.Box(
             low=-np.inf, high=np.inf, shape=(INPUTS,), dtype=np.float32
@@ -86,13 +98,13 @@ class RobotArmEnv(gym.Env):
         # Load built-in PyBullet assets
         p.setAdditionalSearchPath(pybullet_data.getDataPath())
 
-
     def reset(self, seed=None, options=None):
         """Reset the environment to its initial state."""
         super().reset(seed=seed)
 
         p.resetSimulation()
         p.setGravity(0, 0, -9.81)
+        p.setTimeStep(SIM_TIMESTEP)
         p.loadURDF("plane.urdf")
 
         self.robot = p.loadURDF(
@@ -124,17 +136,21 @@ class RobotArmEnv(gym.Env):
         self.angle = self.prev_angle
 
         self.ticks_stopped = 0
-        self.prev_dist = 0
+
+        # Start prev_dist at the actual distance-to-target rather than 0, so
+        # the first step (and the step right after each phase switch) isn't
+        # penalized for a "jump" in distance that never really happened.
+        target_z = self.nod_high if self.phase == 0 else self.nod_low
+        self.prev_dist = abs(start_pos - target_z)
 
         # Initialize action history
         self.action_history = [0.0] * self.action_history_length
 
         return self._get_obs(), {}
 
-
     def step(self, action):
 
-        dt = 1 / 240
+        dt = SIM_TIMESTEP
 
         # Convert policy output to a target joint angle
         target_angle = np.clip((float(action[0]) + 1) * 90, 0, 180)
@@ -155,6 +171,7 @@ class RobotArmEnv(gym.Env):
             maxVelocity=max_velocity_rad,
         )
 
+        # Because the rest of the joints kept on moving by itself
         for j, angle in start_pose.items():
             if j != 9:
                 p.setJointMotorControl2(
@@ -186,6 +203,8 @@ class RobotArmEnv(gym.Env):
             angle_difference,
         )
 
+        obs = self._get_obs()
+
         # Update state for the next step
         self.prev_tip_z = tip_z
         self.prev_velocity = tip_z_vel
@@ -197,8 +216,7 @@ class RobotArmEnv(gym.Env):
         terminated = False
         truncated = truncated or (self.step_count >= TOTAL_STEPS)
 
-        return self._get_obs(), reward, terminated, truncated, {}
-
+        return obs, reward, terminated, truncated, {}
 
     # Helper methods
     def _get_tip_z(self):
@@ -209,6 +227,7 @@ class RobotArmEnv(gym.Env):
         """Build the observation vector."""
         joint_states = p.getJointStates(self.robot, ACTIVE_JOINTS)
         joint_pos = [s[0] for s in joint_states]
+        joint_angle_change = self.angle - self.prev_angle
 
         tip_z = self._get_tip_z()
         tip_z_vel = float(
@@ -222,6 +241,7 @@ class RobotArmEnv(gym.Env):
         return np.array(
             joint_pos
             + [
+                joint_angle_change,
                 tip_z,
                 tip_z_vel,
                 float(self.phase),
@@ -232,7 +252,6 @@ class RobotArmEnv(gym.Env):
             + self.action_history,
             dtype=np.float32,
         )
-
 
     def _reward(self, tip_z, tip_z_accel, angle_difference):
         reward = 0.0
@@ -259,13 +278,13 @@ class RobotArmEnv(gym.Env):
         # Reward reaching the current target
         if self.phase == 0 and tip_z >= self.nod_high:
             self.phase = 1
-            self.prev_dist = 0
+            self.prev_dist = abs(tip_z - self.nod_low)
             reward += 30.0
 
         elif self.phase == 1 and tip_z <= self.nod_low:
             self.phase = 0
             self.nods += 1
-            self.prev_dist = 0
+            self.prev_dist = abs(tip_z - self.nod_high)
             reward += 30.0
 
         # Penalize remaining still for too long

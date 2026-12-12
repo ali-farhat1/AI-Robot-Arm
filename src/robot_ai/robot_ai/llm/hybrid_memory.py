@@ -5,6 +5,8 @@ what they represent, unified under one hybrid (keyword + semantic) search.
 Requires: pip install sentence-transformers
 """
 import os
+
+# For Hybrid-Memory, to make it stop alot of non-sense in the beginning
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
@@ -143,6 +145,7 @@ class SkyeMemory:
         return results
 
 
+# Test 
 if __name__ == "__main__":
     mem = SkyeMemory()
 

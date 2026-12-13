@@ -18,6 +18,7 @@ import serial
 from PIL import Image
 
 
+
 def open_camera(port="/dev/ttyUSB0"):
     ser = serial.Serial()
     ser.port = port
@@ -117,6 +118,8 @@ def capture_image(ser, timeout=60):
 
     print("Image received successfully!")
     print("Resolution:", image.size)
+    if __name__ != "__main__":
+        image.save("captured_image_func.jpg")
     return image
 
 

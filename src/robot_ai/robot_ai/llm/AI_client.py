@@ -24,8 +24,7 @@ from .memory_manager import *
 from .hybrid_memory import SkyeMemory
 from .soul_exit_update import record_identity_proposal, update_soul_on_exit
 
-# Face Revognizer
-from robot_ai.utils.face_recognizer import FaceRecognizer
+
 
 # ── Logging ──
 logging.basicConfig(level=logging.INFO)
@@ -146,6 +145,9 @@ def log_diary(line: str) -> None:
     log = mem["episodic_log"]
     if line in log[-20:]:                         # do not repeat a recent diary line
         return
+
+    log.append(line)
+    del log[:-200] 
 
 
 # ── System prompt builder ──
@@ -390,7 +392,8 @@ class GroqClient:
             return True
 
         top = {"text": str, "goals": list, "action_sequence": list,
-               "memory": dict, "identity_proposal": str, "memory_query": str}
+                "abilities": str, "memory": dict,
+                "identity_proposal": str, "memory_query": str}
         if not check(data, top, "reply", required=("text",)):
             return False
 
@@ -567,7 +570,7 @@ class GroqClient:
             ai_context = str(addtional_ai_context) + ", " + "current chat: " + str(self.chat_history)
         
         #print(system)
-        #print(f"Additonial contxt\n", ai)
+        print(f"Additonial contxt\n", ai_context)
 
         # ── Call AI normally with build in function ──
         result = self.chat_json(prompt, system=system, max_tokens=max_tokens, addtional_ai_context=ai_context)

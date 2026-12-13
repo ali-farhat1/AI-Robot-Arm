@@ -12,6 +12,9 @@ from pathlib import Path
 from datetime import datetime
 from robot_ai.llm.AI_client import GroqClient
 
+# Face Recognizer
+from robot_ai.utils.face_recognizer import FaceRecognizer
+
 
 robot_actions = ["up_down", "right_left", "look_forward", "look_up", "look_down", "tilt_left", "tilt_right"]
 
@@ -45,6 +48,17 @@ class Brain(Node):
 
         # AI Client
         self.client = GroqClient()
+
+        # Face recognizer. recognize_with_camera() does the camera part
+        # by itself, the brain only has to call it.
+        try:
+            self.face_recognizer = FaceRecognizer()
+        except Exception as e:
+            self.face_recognizer = None
+            self.get_logger().error(f"Face recognition not available: {e}")
+
+        # The first message of a session sends who Skye can see.
+        self.session_started = False
 
         # Messages waiting to be processed
         self.pending_messages = []
@@ -276,10 +290,42 @@ class Brain(Node):
 
 
     
+    def recognize_face(self):
+        """Look with the camera. Returns the people, or None if looking failed."""
+        if self.face_recognizer is None:
+            return None
+
+        try:
+            self.send_status("Looking")
+            found = self.face_recognizer.recognize_with_camera()
+        except Exception as e:
+            self.get_logger().error(f"Could not recognize face: {e}")
+            return None
+
+        # The AI only needs who and how sure, not box coordinates.
+        people = [{"name": person["name"], "score": person["score"]}
+                  for person in found]
+        self.get_logger().info(f"Face recognition: {people}")
+        return people
+
+
     def process_user_message(self, message):
 
-        # Get initial AI response
-        response = self.ai_chat(message)
+        # Beginning of a session: look once, and send who is there
+        # together with the first message.
+        looked_this_message = False
+        if not self.session_started:
+            self.session_started = True
+            looked_this_message = True
+            people = self.recognize_face()
+            context = {"people_in_front_of_skye":
+                       people if people else
+                       "looking failed" if people is None
+                       else "no face found in the photo"}
+            response = self.ai_chat(message, addtional_ai_context=context)
+        else:
+            # Get initial AI response
+            response = self.ai_chat(message)
 
         # Save every response received from the AI
         self.save_ai_history(message, response)
@@ -292,6 +338,38 @@ class Brain(Node):
 
         if not response:
             return False
+
+        # Skye asked to use the face_recognize ability: look, send the
+        # result back, and the follow-up is the real answer. Skipped if
+        # the session-start look just happened, that result is fresh.
+        # If the person directly asks Skye to look, do not rely on Skye
+        # remembering to set the ability, look anyway.
+        asked_to_look = any(word in message.lower() for word in
+                            ("look", "recognize", "recognise", "who am i",
+                             "who is this", "who are they", "face recogn"))
+        if (response.get("abilities") == "face_recognize" or asked_to_look) \
+                and not looked_this_message:
+            people = self.recognize_face()
+            context = {"face_recognition_result":
+                       people if people else
+                       "failed, camera did not return a photo"
+                       if people is None
+                       else "no face found in the photo"}
+            response = self.ai_chat(
+                prompt="Here is the face_recognize result. Answer the person now.",
+                addtional_ai_context=context)
+
+            if not response:
+                return False
+
+            # One look per message, so Skye cannot loop looking forever.
+            response.pop("abilities", None)
+
+            # The follow-up may still want a memory.
+            response = self.resolve_memory(response)
+
+            if not response:
+                return False
 
         # Execute robot actions
         try:   # This is because now it is only mandatory for the AI to send "text". Others are optional

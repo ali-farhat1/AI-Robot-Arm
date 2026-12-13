@@ -24,6 +24,8 @@ os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 import cv2
 import numpy as np
 
+from robot_ai.utils.camera import open_camera, capture_image
+
 
 class FaceRecognizer:
     def __init__(self, model_dir=None, known_dir=None, threshold=0.45):
@@ -45,6 +47,7 @@ class FaceRecognizer:
         )
 
         self.known = []  # [(name, embedding), ...]
+        self.ser = None  # camera connection, opened on the first look
         self.load_known_faces(self.known_dir)
 
     def load_known_faces(self, known_dir):
@@ -106,36 +109,23 @@ class FaceRecognizer:
             })
         return people
 
-    def recognize_with_camera(self, ser=None, port="/dev/ttyUSB0"):
-        """Take a photo with the ESP32 camera and recognize who is in it.
-
-        Returns the same list as recognize(), or [] if no photo came back.
-        Pass an already-open ser if you have one: opening the camera takes
-        a few seconds and can reset the ESP32, so Skye should open it once
-        and keep passing the same ser in.
-        """
-        # Imported here, not at the top, so this file still works on its
-        # own for plain images even if pyserial/the camera is not around.
-        try:
-            from robot_ai.utils.camera import open_camera, capture_image
-        except ImportError:
-            from camera import open_camera, capture_image
-
-        opened_here = ser is None
-        if opened_here:
-            ser = open_camera(port)
+    def recognize_with_camera(self):
+        """Take a photo with the ESP32 camera and recognize who is in it."""
+        # Open the camera once and keep it, reopening every look is slow
+        # and can reset the ESP32.
+        if self.ser is None:
+            self.ser = open_camera()
 
         try:
-            image = capture_image(ser)
-        finally:
-            if opened_here:
-                ser.close()
+            image = capture_image(self.ser)
+        except Exception:
+            self.ser = None  # broken connection, reopen on the next look
+            raise
 
         if image is None:
             return []
 
-        # The camera gives a PIL image (RGB), recognize() wants an OpenCV
-        # frame (BGR). Same pixels, colours in the other order.
+        # Camera gives PIL (RGB), recognize() wants OpenCV (BGR).
         frame = cv2.cvtColor(np.array(image.convert("RGB")),
                              cv2.COLOR_RGB2BGR)
         return self.recognize(frame)
@@ -165,12 +155,12 @@ class FaceRecognizer:
 if __name__ == "__main__":
     import sys
 
-    # python3 face_recognizer.py            -> ESP32 camera, default folders
-    # python3 face_recognizer.py camera     -> same thing
-    # python3 face_recognizer.py photo.jpg  -> check one image
-    # Old way still works too:
-    # python3 face_recognizer.py models known_faces camera
-    # python3 face_recognizer.py models known_faces photo.jpg
+    # After sourcing the workspace:
+    # python3 -m robot_ai.utils.face_recognizer            -> ESP32 camera
+    # python3 -m robot_ai.utils.face_recognizer camera     -> same thing
+    # python3 -m robot_ai.utils.face_recognizer photo.jpg  -> one image
+    # Old way still works too, with models/known_faces given:
+    # python3 -m robot_ai.utils.face_recognizer models known_faces camera
     args = sys.argv[1:]
 
     if len(args) == 3:

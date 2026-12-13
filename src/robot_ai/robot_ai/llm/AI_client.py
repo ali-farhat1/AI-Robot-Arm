@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 # ── Local modules ──
 from .memory_manager import *
 from .hybrid_memory import SkyeMemory
+from .soul_exit_update import record_identity_proposal, update_soul_on_exit
 
 # ── Logging ──
 logging.basicConfig(level=logging.INFO)
@@ -51,7 +52,6 @@ ROOT = Path(__file__).resolve().parent.parent
 PROMPT_PATH = ROOT / "prompts" / "prompt.txt"
 MEMORY_PROMPT_PATH = ROOT / "prompts" / "memoryprompt.txt"           # used when saving memories on "exit"
 FORMAT_CORRECTOR_PROMPT = ROOT / "prompts" / "formatcorrectorprompt.txt"  # used to repair bad JSON
-SPIRIT_PROMPT = ROOT / "prompts" / "spirit.txt"
 SAFTEY_PROMPT = ROOT / "prompts" / "saftey.txt"
 RESPONSE_RULES = ROOT / "prompts" / "response_rules.txt"
 BODY_DYNAMIC = ROOT / "prompts" / "body_dynamic.txt" 
@@ -105,7 +105,8 @@ def load_memory() -> dict:
                 "recent_conversation": [],
                 "pending_identity_proposal": ""
             },
-            "episodic_log": []
+            "episodic_log": [],
+            "pending_identity_proposals": []
         }
 
 
@@ -292,6 +293,31 @@ class GroqClient:
         reponse = memory.recall(query)
 
         return reponse
+
+
+    def _update_soul_on_exit(self):
+        """Let the editor AI minimally update soul.md from this session."""
+        pending = mem.setdefault("pending_identity_proposals", [])
+        try:
+            report = update_soul_on_exit(
+                SOUL_MD,
+                pending,
+                self.chat_history,
+                lambda messages: self._call_with_retry(
+                    messages,
+                    max_tokens=1200,
+                    temperature=0.2,
+                    response_format={"type": "json_object"},
+                ),
+            )
+        except Exception:
+            logger.exception("Soul update on exit failed; proposals kept")
+            return None
+
+        pending.clear()
+        save_memory()
+        print("Soul update:", report)
+        return report
 
     # ──────────────────────────────────────────────────────────────────────
     # Response validation
@@ -489,13 +515,18 @@ class GroqClient:
         if system is None:
             system = build_system_prompt()
 
-        # ── Special command: "exit" saves this chat to long-term memory ──
+        # ── Special command: "exit" saves this chat to long-term memory and update soul ──
         if prompt.lower() == "exit":
+            self._update_soul_on_exit()
+
             current = str(self.chat_history)
-            memeory_saver = self.chat_json(prompt=current, system=MEMORY_PROMPT_PATH)
-            memory.ai_add(memeory_saver)
-            print(memeory_saver)
-            return {}
+            try:
+                memeory_saver = self.chat_json(prompt=current, system=MEMORY_PROMPT_PATH)     # Very Bad right now
+                memory.ai_add(memeory_saver)
+                print(memeory_saver)
+            except Exception:
+                logger.exception("Long-term memory save on exit failed")
+            return {text : "Sucess"}
 
         # ── Build the extra context sent along with the system prompt ──
         ai_context = str(addtional_ai_context)
@@ -510,6 +541,9 @@ class GroqClient:
         result = self.chat_json(prompt, system=system, max_tokens=max_tokens, addtional_ai_context=ai_context)
 
         # ── Record the turn ──
+        pending = mem.setdefault("pending_identity_proposals", [])
+        record_identity_proposal(pending, result, prompt)
+
         self.chat_history.append({"User": prompt, "Skye": result})
 
         mem["working_memory"]["recent_conversation"].append({"user": prompt, "skye": result})

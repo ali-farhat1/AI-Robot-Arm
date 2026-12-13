@@ -8,6 +8,7 @@ src/robot_ai/robot_ai/memory/
 *.egg-info/
 *.env
 src/robot_ai/robot_ai/ai_chat_history.txt
+src/robot_ai/robot_ai/utils/captured_image.jpg
 api_keys.env
 memory.json
 ai_chat_history.txt

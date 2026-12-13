@@ -95,7 +95,6 @@ def load_memory() -> dict:
     except Exception as e:
         logger.warning(f"⚠️ memory.json couldn't be loaded: {e}")
         return {
-            "identity": "",
             "goals": {"wants": [], "longing": 0.0, "next_try": ""},
             "working_memory": {
                 "state": "",
@@ -130,20 +129,20 @@ def reset_working_memory() -> None:
     wm["state"] = ""
     wm["mood"] = {"v": 0.0, "e": 0.0}
     wm["recent_conversation"] = []
-    wm["pending_identity_proposal"] = ""
+    # Old fields from before soul.md / pending_identity_proposals took over.
+    wm.pop("pending_identity_proposal", None)
+    mem.pop("identity", None)
     save_memory()
 
-# NEW: append-only diary write. episodic_log is the diary — dedup against the
-# last line so a repeated turn doesn't spam it, cap it so it can't grow forever.
+# NEW: append-only diary write. episodic_log is the diary — dedup against
+# recent lines so repeats don't spam it, cap it so it can't grow forever.
 def log_diary(line: str) -> None:
-    line = " ".join(line.split()).strip()[:140]   # collapse whitespace, max 140 chars
+    line = " ".join(line.split()).strip()[:240]   # collapse whitespace, keep it one line
     if not line:
         return
     log = mem["episodic_log"]
-    if log and log[-1] == line:                   # skip exact repeat of last entry
+    if line in log[-20:]:                         # do not repeat a recent diary line
         return
-    log.append(line)
-    mem["episodic_log"] = log[-200:]              # keep only the last 200 entries
 
 
 # ── System prompt builder ──
@@ -192,6 +191,7 @@ class GroqClient:
 
         # Current chat stored in memory for less delay
         self.chat_history = []
+        self._memory_saved_until = 0 # How many times the curent chat has been saved, so no duplicates.
         reset_working_memory()     # Becuase new session
 
         # Kept for compatibility with the rest of Skye's code
@@ -307,6 +307,29 @@ class GroqClient:
 
         return reponse
 
+    def _save_memories_on_exit(self):
+        """Ask hybrid memory to extract/store memories from unsaved turns."""
+        unsaved_chat = self.chat_history[self._memory_saved_until:]
+        try:
+            report = memory.save_session_on_exit(
+                unsaved_chat,
+                load_system_prompt(SOUL_MD),
+                load_system_prompt(MEMORY_PROMPT_PATH),
+                lambda messages: self._call_with_retry(
+                    messages,
+                    max_tokens=1800,
+                    temperature=0.2,
+                    response_format={"type": "json_object"},
+                ),
+            )
+        except Exception:
+            logger.exception("Long-term memory save on exit failed; will retry next exit")
+            return None
+
+        self._memory_saved_until = len(self.chat_history)
+        print("Memory update:", report)
+        return report
+
 
     def _update_soul_on_exit(self):
         """Let the editor AI minimally update soul.md from this session."""
@@ -369,7 +392,7 @@ class GroqClient:
             return False
 
         memory = data.get("memory", {})
-        if not check(memory, {"state": str, "mood": dict, "log": str}, "memory"):
+        if not check(memory, {"state": str, "mood": dict, "log": str, "rule": str}, "memory"):
             return False
 
         if "mood" in memory:
@@ -531,15 +554,8 @@ class GroqClient:
         # ── Special command: "exit" saves this chat to long-term memory and update soul ──
         if prompt.lower() == "exit":
             self._update_soul_on_exit()
-
-            current = str(self.chat_history)
-            try:
-                memeory_saver = self.chat_json(prompt=current, system=MEMORY_PROMPT_PATH)     # Very Bad right now
-                memory.ai_add(memeory_saver)
-                print(memeory_saver)
-            except Exception:
-                logger.exception("Long-term memory save on exit failed")
-            return {"text" : "Sucess"}
+            self._save_memories_on_exit()
+            return {"text": "Success"}
 
         # ── Build the extra context sent along with the system prompt ──
         ai_context = str(addtional_ai_context)
@@ -559,9 +575,44 @@ class GroqClient:
 
         self.chat_history.append({"User": prompt, "Skye": result})
 
-        mem["working_memory"]["recent_conversation"].append({"user": prompt, "skye": result})
-        mem["working_memory"]["recent_conversation"] = mem["working_memory"]["recent_conversation"][CAP:]
-        log_diary(result.get("text", ""))
+        # Actually use the memory fields Skye sends back. Before this they
+        # were checked, then quietly dropped.
+        wm = mem.setdefault("working_memory", {})
+        reply_memory = result.get("memory", {})
+        if reply_memory.get("state"):
+            wm["state"] = reply_memory["state"].strip()[:120]
+        if isinstance(reply_memory.get("mood"), dict):
+            mood = reply_memory["mood"]
+            wm["mood"] = {
+                "v": max(-1.0, min(1.0, float(mood.get("v", 0.0)))),
+                "e": max(0.0, min(1.0, float(mood.get("e", 0.0)))),
+            }
+        rule = reply_memory.get("rule", "").strip()
+        if rule and rule.lower() not in [r.lower() for r in wm.setdefault("rules", [])]:
+            wm["rules"] = (wm["rules"] + [rule[:240]])[-30:]
+
+        # Goals arrive as goal/task objects; memory.json keeps the simple
+        # wants + next_try shape that build_system_prompt already reads.
+        if isinstance(result.get("goals"), list):
+            goals = mem.setdefault("goals", {"wants": [], "longing": 0.0, "next_try": ""})
+            goals["wants"] = [g["goal"] for g in result["goals"] if g.get("goal")]
+            goals["next_try"] = next(
+                (t["name"] for g in result["goals"] for t in g.get("tasks", [])
+                if t.get("status") != "done" and t.get("name")),
+                "",
+            )
+
+        # Keep recent_conversation readable, and leave memory-query plumbing
+        # out of it. The full turn still lives in chat_history for exit.
+        if prompt != "Here is what you recalled." and not result.get("memory_query"):
+            recent = wm.setdefault("recent_conversation", [])
+            recent.append({"user": prompt, "skye": result.get("text", "")})
+            wm["recent_conversation"] = recent[CAP:]
+
+        # The diary is for memory.log, not every spoken line. That is what
+        # stopped it filling up with "Hello." and half-finished sentences.
+        if reply_memory.get("log"):
+            log_diary(reply_memory["log"])
         save_memory()
 
         return result

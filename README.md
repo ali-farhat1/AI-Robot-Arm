@@ -6,7 +6,7 @@ remember previous conversations, and gradually update a personality file
 (`soul.md`) over time. Vision and face recognition are currently being
 added.
 
-This is an ongoing learning project, not a finished product. Some parts
+This is an ongoing learning project. Some parts
 work well, others are still experimental, and the code reflects that.
 Expect rough edges.
 

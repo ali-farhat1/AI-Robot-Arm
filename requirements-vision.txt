@@ -1,0 +1,9 @@
+# Skye — camera / face recognition dependencies (in progress)
+#
+#   pip install -r requirements.txt -r requirements-vision.txt
+#
+# Face recognition is CPU-only: OpenCV YuNet finds faces, SFace names them.
+# The two ONNX models and known_faces/ photos are kept out of git
+# (large model file, private photos).
+
+opencv-python-headless>=4.8   # YuNet + SFace; tested with OpenCV 5.x

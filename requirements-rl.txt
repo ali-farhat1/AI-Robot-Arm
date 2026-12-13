@@ -1,0 +1,11 @@
+# Skye — reinforcement-learning training dependencies (simulation only)
+#
+#   pip install -r requirements.txt -r requirements-rl.txt
+#
+# Only needed for src/robot_control/robot_control/Robot_RL/ —
+# the live robot does not use any of this yet.
+
+gymnasium>=0.29           # RL environment API
+pybullet>=3.2.5           # physics simulation of the arm
+stable-baselines3>=2.0    # PPO / A2C training
+tensorboard>=2.14         # training logs in Robot_RL/training/logs/

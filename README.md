@@ -2,11 +2,10 @@
 
 Skye is a 6-DOF robot arm with a personality, built as a personal student
 project. Skye can hold a conversation, move while talking, sense distance,
-remember previous conversations, and gradually update a personality file
-(`soul.md`) over time. Vision and face recognition are currently being
-added.
+remember previous conversations, recognise faces, and gradually update a
+personality file (`soul.md`) over time.
 
-This is an ongoing learning project. Some parts
+This is an ongoing learning project, not a finished product. Some parts
 work well, others are still experimental, and the code reflects that.
 Expect rough edges.
 
@@ -26,28 +25,49 @@ Expect rough edges.
   reflections) searchable by meaning as well as keywords
 - **Personality** — defined in `soul.md`. Identity changes proposed during
   a conversation are reviewed on exit, and only a minimal edit is applied
-- **Vision (in progress)** — an ESP32 camera sends photos over serial, and
-  CPU face recognition (OpenCV YuNet + SFace) works standalone. Integration
-  with the brain is the current work in progress
+- **Vision** — an ESP32 camera sends photos over serial, and CPU face
+  recognition (OpenCV YuNet + SFace) identifies who is in front of Skye.
+  Skye looks once at the start of a session, and again when the
+  `face_recognize` ability is used or a look is requested directly
 - **Reinforcement learning (experimental)** — nodding behaviour trained in
   PyBullet with Stable-Baselines3 (PPO/A2C); not yet connected to the
   physical arm
 
 ## How it works
 
-```text
-chat UI → brain.py → Groq LLM (soul.md + memory + sensor context)
-                          ↓
-            reply + gestures + memory updates
-                          ↓
-     controller → servo_angles → ESP32 → 6 servos
-                          ↑
-       live servo positions + ultrasonic distance
+```mermaid
+flowchart LR
+    Person --> UI["robot_ui<br/>chat + speech"]
+    UI -->|"/ai/request"| Brain["brain.py<br/>ROS 2 hub"]
+    Brain -->|"/ai/response"| UI
+    Brain --> Client["GroqClient<br/>prompt + validation"]
+    Client --> Groq["Groq API<br/>gpt-oss-120b"]
+    Prompts["prompts/<br/>soul.md · rules · body"] --> Client
+    Client <--> MemJSON["memory.json<br/>working memory + diary"]
+    Brain -->|"memory_query"| Hybrid["hybrid memory<br/>long-term recall"]
+    Client -->|"on exit"| Hybrid
+    Client -->|"on exit"| Soul["soul editor<br/>minimal soul.md edit"]
+    Soul --> Prompts
+    Brain <-->|"abilities: face_recognize"| Face["FaceRecognizer<br/>YuNet + SFace"]
+    Cam["ESP32-CAM<br/>serial JPEG"] --> Face
+    Known["known_faces/ + models/"] --> Face
+    Brain -->|"/robot_action"| Ctrl["robot_controller<br/>gestures → angles"]
+    Ctrl -->|"servo_angles"| Agent["micro-ROS agent"]
+    Agent --> ESP["ESP32<br/>servos + ultrasonic"]
+    ESP --> Arm["6-DOF arm + claw"]
+    ESP -->|"live_servo_movements"| Ctrl
+    ESP -->|"/ultrasonic_data"| Brain
+    ESP --> Mapping["ultrasonic_mapping<br/>PointCloud2"]
+    Ctrl -->|"/joint_states"| RViz["URDF + TF + RViz"]
+    RViz -->|"TF positions"| Brain
+    RL["RL environment<br/>PyBullet"] -.->|"experimental"| Ctrl
 ```
 
-The system is built on **ROS 2 Humble**, with an ESP32 running micro-ROS
-for servo control and sensing. The LLM is currently Groq
-(`openai/gpt-oss-120b`), chosen for speed and its free tier.
+An interactive version of this graph, with zooming, dragging, and a
+description of every part, is in
+[`docs/architecture.html`](docs/architecture.html). GitHub does not run
+HTML inside a README, so the interactive version needs GitHub Pages
+(Settings → Pages) or simply opening the file in a browser.
 
 Typing `exit` in the chat ends a session properly: the conversation is
 saved to long-term memory and any identity proposals are applied to
@@ -162,7 +182,8 @@ folder is kept local and is not included in the repository.
 - There is no emergency stop, action queue, or full joint-limit protection
   yet. Skye should be supervised while powered, with hands and cables kept
   clear of the arm.
-- Face recognition is not yet integrated into the brain.
+- Face recognition works, but matching scores vary with lighting, angle,
+  and distance, so recognition is not always reliable yet.
 - Skye can speak but cannot yet accept voice input.
 - The reinforcement-learning policy does not control the physical arm.
 - The ESP32 startup pose and controller home pose differ slightly, causing
@@ -174,7 +195,7 @@ folder is kept local and is not included in the repository.
 
 ## Future work
 
-1. Integrate face recognition into the brain, at startup and on request
+1. Improve face-recognition reliability and let Skye learn new faces
 2. Add an action queue, joint clamping, and an emergency stop
 3. Add voice input
 4. Provide a single launch file for the complete system
@@ -185,4 +206,3 @@ folder is kept local and is not included in the repository.
 
 No license has been selected yet. Please open an issue before reusing
 parts of this project.
-

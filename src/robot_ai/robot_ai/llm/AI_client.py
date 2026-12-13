@@ -102,8 +102,7 @@ def load_memory() -> dict:
                 "mood": {"v": 0.0, "e": 0.0},
                 "rules": [],
                 "reflexes": [],
-                "recent_conversation": [],
-                "pending_identity_proposal": ""
+                "recent_conversation": []
             },
             "episodic_log": [],
             "pending_identity_proposals": []
@@ -120,6 +119,19 @@ def save_memory() -> None:
 # Loaded once when this module is imported, then updated in place.
 mem = load_memory()
 
+# Resets the working memory section in the json
+def reset_working_memory() -> None:
+    """Clear session-only working memory for a new session.
+
+    Standing rules and reflexes are kept because they are meant to persist.
+    Goals, diary, and pending identity proposals also persist.
+    """
+    wm = mem.setdefault("working_memory", {})
+    wm["state"] = ""
+    wm["mood"] = {"v": 0.0, "e": 0.0}
+    wm["recent_conversation"] = []
+    wm["pending_identity_proposal"] = ""
+    save_memory()
 
 # NEW: append-only diary write. episodic_log is the diary — dedup against the
 # last line so a repeated turn doesn't spam it, cap it so it can't grow forever.
@@ -180,6 +192,7 @@ class GroqClient:
 
         # Current chat stored in memory for less delay
         self.chat_history = []
+        reset_working_memory()     # Becuase new session
 
         # Kept for compatibility with the rest of Skye's code
         self.last_reasoning_details = None
@@ -526,7 +539,7 @@ class GroqClient:
                 print(memeory_saver)
             except Exception:
                 logger.exception("Long-term memory save on exit failed")
-            return {text : "Sucess"}
+            return {"text" : "Sucess"}
 
         # ── Build the extra context sent along with the system prompt ──
         ai_context = str(addtional_ai_context)

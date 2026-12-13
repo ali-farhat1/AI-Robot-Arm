@@ -24,6 +24,9 @@ from .memory_manager import *
 from .hybrid_memory import SkyeMemory
 from .soul_exit_update import record_identity_proposal, update_soul_on_exit
 
+# Face Revognizer
+from robot_ai.utils.face_recognizer import FaceRecognizer
+
 # ── Logging ──
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("groq_client")

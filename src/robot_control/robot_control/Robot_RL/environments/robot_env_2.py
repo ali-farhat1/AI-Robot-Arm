@@ -144,7 +144,7 @@ class RobotArmEnv(gym.Env):
         self.already_finished = False
 
 
-        self.friction = random.uniform(0.88, 0.99)(0.88, 0.99)
+        self.friction = random.uniform(0.88, 0.99)
 
 
         # Reset to start pose

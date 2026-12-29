@@ -4,15 +4,24 @@ import ikpy.utils.plot as plot_utils
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Header, Float32MultiArray, String
+from std_msgs.msg import Header, Float32MultiArray, String, Bool
 import threading
 from dataclasses import dataclass, field
 import math
 import numpy as np
 from pathlib import Path
+import json
+import time
+
+# Action queue + safety limits live in their own file 
+try:
+    from robot_control.robots.action_queue import (
+        GestureQueue, clamp_pose, ESP_STARTUP_POSE, HOME_POSE, SERVO_LIMITS)
+except ImportError:  # running the file directly, not as a package
+    from action_queue import (
+        GestureQueue, clamp_pose, ESP_STARTUP_POSE, HOME_POSE, SERVO_LIMITS)
 
 # Connect to Serial
-print("OKAY")
 #ser = serial.Serial("/dev/ttyUSB0", 115200, timeout=1)
 
 # -----------------------------
@@ -50,7 +59,14 @@ class RobotArm(Node):
         super().__init__('RobotArm_Node')
         self.publisher = self.create_publisher(JointState, '/joint_states', 10)
         self.servo_publisher = self.create_publisher(Float32MultiArray, 'servo_angles', 10)
+        self.status_publisher = self.create_publisher(String, '/robot_action_status', 10)
         self.ai_action = self.create_subscription(String, "/robot_action", self.action_callback, 10)
+        self.estop_sub = self.create_subscription(Bool, "/robot_estop", self.estop_callback, 10)
+
+        # One gesture at a time, in order. Limits are in action_queue.py
+        # and MUST be calibrated on the real arm
+        self.gesture_queue = GestureQueue()
+        self.have_feedback = False
         self.live_servo_movements = self.create_subscription(
             Float32MultiArray, 'live_servo_movements', self.servo_movements_callback, 10)
 
@@ -70,93 +86,74 @@ class RobotArm(Node):
 
         # For Rviz
         self.rviz_timer = self.create_timer(0.2, self.update)
-        # For Actions
+        # For Actions: checks gesture timeouts and the feedback watchdog
         self.timer = self.create_timer(0.2, self.action_update)
-        self.state = "idle"
-        self.target = None
-        self.original = None
 
         # Debugging purposes
         #self.manual_timer = self.create_timer(0.2, self.manual_command_loop)
 
     def starting_pose(self):
-        # Move the arm to the configured default/home pose on startup
-        self.s0, self.s1, self.s2, self.s3, self.s4, self.s5 = cfg.ik_start_pose
-        self.sendCommand("N", self.s0, self.s1, self.s2, self.s3, self.s4, self.s5)
-        print("Ready")
+        # Start from the pose the ESP32 boots into and send NOTHING yet.
+        # The first live feedback tells us where the arm really is, so
+        # starting the controller no longer makes the arm jump to home.
+        # look_forward is still the way to ask for the home pose.
+        self.s0, self.s1, self.s2, self.s3, self.s4, self.s5 = ESP_STARTUP_POSE
+        print("Ready (waiting for first servo feedback)")
 
     def servo_movements_callback(self, msg):
-        # Update internal servo angles when a live movement message arrives
+        # Update internal servo angles when a live movement message arrives.
+        # These are the arm's REAL angles; sendCommand must not overwrite
+        # them with targets, or completion detection compares a target
+        # against itself.
         if len(msg.data) >= 6:
             self.s0, self.s1, self.s2, self.s3, self.s4, self.s5 = msg.data[:6]
+            if not self.have_feedback:
+                self.have_feedback = True
+                print("First servo feedback received:", list(msg.data[:6]))
+            commands, events = self.gesture_queue.on_feedback(list(msg.data[:6]))
+            self._run_queue_output(commands, events)
         else:
             self.get_logger().warn("Received servo message with fewer than 6 elements!")
 
-    def action_callback(self, msg):
-        # Trigger a predefined action (e.g. up_down, right_left) if it's recognized
-        # TODO: Need to approve architecture since its based on hardcoded numbers 
-        # TODO:  Make a Que for the actions
+    def _run_queue_output(self, commands, events):
+        # Publish whatever the queue decided: status first, then poses.
+        for event in events:
+            status = String()
+            status.data = json.dumps(event)
+            self.status_publisher.publish(status)
+            print("ACTION STATUS:", status.data)
+        for pose in commands:
+            self.sendCommand(mode='M', s0=pose[0], s1=pose[1], s2=pose[2],
+                             s3=pose[3], s4=pose[4], s5=pose[5])
 
+    def estop_callback(self, msg):
+        # /robot_estop true: clear the queue and hold the current pose.
+        # false: allow actions again. Nothing resumes by itself.
+        if msg.data:
+            print("E-STOP: clearing action queue, holding pose")
+            commands, events = self.gesture_queue.estop()
+        else:
+            print("E-STOP cleared")
+            commands, events = self.gesture_queue.clear_estop()
+        self._run_queue_output(commands, events)
+
+    def action_callback(self, msg):
+        # Queue a predefined action (e.g. up_down, right_left).
+        # Gestures now play one at a time in the order they arrived,
+        # instead of overwriting each other. Waypoints and safety
+        # limits live in action_queue.py.
         if msg.data not in cfg.actions:
+            print("ACTION DROPPED (unknown):", msg.data)
             return
 
         print("ACTION IS:", msg.data)
-
-        if msg.data == "up_down":
-            self.original = self.s3
-            self.target = max(self.s3 - 40, 0)
-            self.state = "move_to_target"
-            self.sendCommand(mode='M', s0=self.s0, s1=self.s1, s2=self.s2, s3=self.target, s4=self.s4, s5=self.s5)
-
-        elif msg.data == "right_left":
-            self.original = self.s0
-            self.target = min(self.s0 - 40, 180)
-            self.state = "move_to_target"
-            self.sendCommand(mode='M', s0=self.target, s1=self.s1, s2=self.s2, s3=self.s3, s4=self.s4, s5=self.s5)
-
-        elif msg.data == "look_forward":
-            self.starting_pose()
-
-        elif msg.data == "look_up":
-            self.sendCommand(mode='M', s0=self.s0, s1=self.s1, s2=self.s2, s3=0, s4=self.s4, s5=self.s5)
-
-        elif msg.data == "look_down":
-            self.sendCommand(mode='M', s0=self.s0, s1=self.s1, s2=self.s2, s3=180, s4=self.s4, s5=self.s5)
-
-        elif msg.data == "tilt_left":
-            self.sendCommand(mode='M', s0=self.s0, s1=self.s1, s2=self.s2, s3=self.s3, s4=135, s5=self.s5)
-
-        elif msg.data == "tilt_right":
-            self.sendCommand(mode='M', s0=self.s0, s1=self.s1, s2=self.s2, s3=self.s3, s4=45, s5=self.s5)
-
+        commands, events = self.gesture_queue.enqueue(msg.data)
+        self._run_queue_output(commands, events)
 
     def action_update(self):
-        # STEP 1: reached target → go back
-        if self.state == "move_to_target":
-            if abs(self.s3 - self.target) < 2 or abs(self.s0 - self.target) < 2:
-                self.state = "move_to_home"
-                self.sendCommand(
-                    mode='M',
-                    s0=self.original if self.target == self.s0 else self.s0,
-                    s1=self.s1,
-                    s2=self.s2,
-                    s3=self.original if self.target == self.s3 else self.s3,
-                    s4=self.s4,
-                    s5=self.s5
-                )
-        # STEP 2: reached home → finish
-        elif self.state == "move_to_home":
-            if self.s3 == self.original or self.s0 == self.original:
-                self.state = "idle"
-                self.sendCommand(
-                    mode='M',
-                    s0=self.original if self.target == self.s0 else self.s0,
-                    s1=self.s1,
-                    s2=self.s2,
-                    s3=self.original if self.target == self.s3 else self.s3,
-                    s4=self.s4,
-                    s5=self.s5
-                )
+        # Timer tick: waypoint timeouts and the feedback watchdog.
+        commands, events = self.gesture_queue.tick()
+        self._run_queue_output(commands, events)
 
     # ----- SENDING THE ANGLES TO RVIZ -----
     def update(self):
@@ -173,19 +170,26 @@ class RobotArm(Node):
         ]
         self.publisher.publish(msg)
 
-    def clamp_angle(self, a):
-        # Keep a servo angle within the valid 0-180 degree range
-        return max(0, min(180, a))
+    def clamp_angle(self, a, index=0):
+        # Keep a servo angle within its calibrated limits (action_queue.py)
+        low, high = SERVO_LIMITS[index]
+        return max(low, min(high, a))
 
     def sendCommand(self, mode, s0, s1, s2, s3, s4, s5=0, move_time=1):
-        # Package servo angles into a message and publish/send them to the arm
+        # Package servo angles into a message and publish/send them to the arm.
+        # Every command is clamped to the per-servo safety limits here,
+        # no matter who asked for it (gesture, IK, or manual). Unusable
+        # poses (NaN, wrong shape) are dropped, never sent.
+        command = clamp_pose([s0, s1, s2, s3, s4, s5])
+        if command is None:
+            print("COMMAND DROPPED (invalid pose):", [s0, s1, s2, s3, s4, s5])
+            return False
         msg = Float32MultiArray()
-        self.s0, self.s1, self.s2, self.s3, self.s4, self.s5 = s0, s1, s2, s3, s4, s5
-        command = [float(s0), float(s1), float(s2), float(s3), float(s4), float(s5)]
-        msg.data = command
+        msg.data = [float(a) for a in command]
         print(f"SENDING: {msg.data}")
         self.servo_publisher.publish(msg)
         self.update()
+        return True
 
     def clamp_target(self, pos):
         # Keep a requested x/y/z target within safe reachable bounds

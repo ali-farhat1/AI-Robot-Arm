@@ -61,8 +61,8 @@ def train():
     model.learn(total_timesteps=int(1e10), tb_log_name=f"{args.gymenv}_{args.sb3_algo}", callback=eval_callback)
 
 def test():        
-    model = sb3_class.load(os.path.join(model_dir, f"{args.sb3_algo}_best_model", "best_model"), env=env)
-    #model = sb3_class.load("/home/ali/ros2_arm/src/my_robot_scripts/my_robot_scripts/models/A2C_best_model/best_model.zip", env=env)
+    #model = sb3_class.load(os.path.join(model_dir, f"{args.sb3_algo}_best_model", "best_model"), env=env)
+    model = sb3_class.load("/home/ali/ros2_arm/src/robot_control/robot_control/Robot_RL/training/models/A2C_best_model/best_model.zip", env=env)
     obs = env.reset()[0] 
     
     env.energy = energy

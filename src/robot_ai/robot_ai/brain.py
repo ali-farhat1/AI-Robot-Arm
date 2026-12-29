@@ -99,11 +99,14 @@ class Brain(Node):
         self.ai_status_publisher.publish(msg)
 
     def take_action(self, Action):
+        # Only real gesture names reach the arm. Anything else the LLM
+        # invents is logged and dropped here, not silently ignored.
+        if not isinstance(Action, str) or Action not in robot_actions:
+            self.get_logger().warn(f"Dropping invalid robot action: {Action!r}")
+            return
         msg = String()
         msg.data = Action
-
-        if Action in robot_actions:    
-            self.robot_action.publish(msg)
+        self.robot_action.publish(msg)
 
     
     def control_publisher_formatter(self, message):
@@ -372,11 +375,15 @@ class Brain(Node):
                 return False
 
         # Execute robot actions
-        try:   # This is because now it is only mandatory for the AI to send "text". Others are optional
-            for action in response.get("action_sequence", []):
+        # action_sequence must be a list of gesture names. A bare string
+        # would otherwise iterate character by character and do nothing.
+        sequence = response.get("action_sequence", [])
+        if isinstance(sequence, list):
+            for action in sequence:
                 self.take_action(action)
-        except Exception as e:
-            pass
+        elif sequence:
+            self.get_logger().warn(
+                f"Dropping non-list action_sequence: {sequence!r}")
 
         # Send response to UI
         msg = String()

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 
 # ---------------------------------------------------------------------------
 # Design tokens. This reads like an instrument panel for Skye, not a generic
@@ -106,6 +106,14 @@ class RobotUI(Node):
         self.status_sub = self.create_subscription(String, "/robot/status", self.status_callback, 10)
 
         self.control_pub = self.create_publisher(String, "/control_signal", 10)
+
+        # Voice input: the mic button tells ears.py to listen or not, and
+        # ears.py sends back what it heard so it shows in the chat.
+        self.mic_on = False
+        self.mic_pub = self.create_publisher(Bool, "/mic/enabled", 10)
+        self.voice_sub = self.create_subscription(
+            String, "/voice/transcript", self.voice_callback, 10
+        )
         self.control_sub = self.create_subscription(
             String, "/control_signal", self.control_subscriber_callback, 10
         )
@@ -330,14 +338,17 @@ class RobotUI(Node):
         self.entry.bind("<FocusOut>", self._on_entry_focus_out)
         self._show_placeholder()
 
+        self.btn_mic = ttk.Button(bottom, text="\U0001F399 Mic: Off", style="Send.TButton", command=self.toggle_mic)
+        self.btn_mic.grid(row=0, column=1, padx=self.sp(4))
+
         self.btn_send = ttk.Button(bottom, text="\u2192 Send", style="Send.TButton", command=self.send_message)
-        self.btn_send.grid(row=0, column=1, padx=self.sp(4))
+        self.btn_send.grid(row=0, column=2, padx=self.sp(4))
 
         self.btn_cancel = ttk.Button(bottom, text="\u2715 Cancel", style="Cancel.TButton", command=self.cancel_wait)
-        self.btn_cancel.grid(row=0, column=2, padx=self.sp(4))
+        self.btn_cancel.grid(row=0, column=3, padx=self.sp(4))
 
         self.btn_clear = ttk.Button(bottom, text="\u21ba Clear", style="Clear.TButton", command=self.clear_chat)
-        self.btn_clear.grid(row=0, column=3, padx=(self.sp(4), 0))
+        self.btn_clear.grid(row=0, column=4, padx=(self.sp(4), 0))
 
     # --- placeholder text for the entry ---
 
@@ -756,6 +767,23 @@ class RobotUI(Node):
         self.root.after(self._heartbeat_interval_ms, self._heartbeat_tick)
 
     # --- ROS callbacks ---
+
+    def toggle_mic(self):
+        self.mic_on = not self.mic_on
+        msg = Bool()
+        msg.data = self.mic_on
+        self.mic_pub.publish(msg)
+        self.btn_mic.configure(text="\U0001F399 Mic: On" if self.mic_on else "\U0001F399 Mic: Off")
+
+    def voice_callback(self, msg):
+        # ears.py heard a "hey skye ..." sentence and already sent it to
+        # the brain. Show it in the chat and wait for the reply, exactly
+        # like a typed message.
+        self.add_message("You", msg.data)
+        self.waiting = True
+        self.toggle_input("disabled")
+        self._set_dot(ACCENT_SKYE, "thinking\u2026")
+        self.show_inline_status("Processing request\u2026")
 
     def send_message(self, event=None):
         if self.entry.instate(["disabled"]):

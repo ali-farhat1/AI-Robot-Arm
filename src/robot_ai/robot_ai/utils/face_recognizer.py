@@ -2,7 +2,7 @@
 
 Known people are just photos in a folder, one subfolder per person:
     known_faces/
-        Farhat/photo1.jpg
+        jack/photo1.jpg
         Ali/photo1.jpg
 
 Then:
